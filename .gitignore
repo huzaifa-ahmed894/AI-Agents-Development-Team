@@ -3,3 +3,5 @@ node_modules
 .venv
 .next
 .taste-skill
+.agents
+brag-output
