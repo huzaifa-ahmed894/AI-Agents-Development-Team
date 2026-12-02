@@ -55,7 +55,7 @@ export function useRuns() {
 
 
  // localStorage is an external system: read it once after mount, write it on every change.
- useEffect(() => { const saved = readRuns(); dispatch({ type: "boot", metas: saved.runs, activeId: saved.activeId }); }, []);
+ useEffect(() => { const saved = readRuns(); dispatch({ type: "boot", metas: saved.runs, activeId: null }); }, []);   // always open on a new project
  useEffect(() => { if (ready && !saveRuns(metas, activeId)) dispatch({ type: "storage-error" }); }, [ready, metas, activeId]);
 
 

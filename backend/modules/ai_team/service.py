@@ -1,59 +1,36 @@
+import asyncio
 import io
 import logging
+import os
 import zipfile
-
 
 from fastapi import HTTPException
 from sqlmodel import Session
 
-
+from core.config import env, env_bool
 from core.database.postgres import Run, engine
-from modules.ai_team.graph import build_team
-from langfuse.langchain import CallbackHandler
-
 from core.mcp import load_mcp_tools
+from modules.ai_team import jobs
+from modules.ai_team.graph import Team, run_team
+from modules.ai_team.tools import safe_path, truncate_tool
 
 _team = None
+_team_lock = asyncio.Lock()
 log = logging.getLogger(__name__)
 
 
 async def get_team():
     global _team  # built on the first request, so the server can start without a model key
-    if _team is None:
-
-        try:
-            docs_tools = await load_mcp_tools()
-        except Exception:
-            log.warning("\n*** Unable to load tools... *** \n")
+    async with _team_lock:
+        if _team is None:
             docs_tools = []
-
-        _team = build_team(docs_tools=docs_tools)
+            if env_bool("ENABLE_DOCS_TOOLS", False):   # Context7 via npx: needs Node, adds many tokens
+                try:
+                    docs_tools = [truncate_tool(t) for t in await asyncio.wait_for(load_mcp_tools(), 60)]
+                except Exception:
+                    log.warning("Unable to load Context7 tools; continuing without them", exc_info=True)
+            _team = Team(docs_tools=docs_tools)
     return _team
-
-
-def last_answer(messages, name):
-    # position and text of a worker's last real reply (not a tool call)
-    for i in range(len(messages) - 1, -1, -1):  # explain it:
-        m = messages[i]
-        if m.type == "ai" and m.name == name and m.content and not m.tool_calls:
-            return i, m.content
-    return -1, ""
-
-
-def summarize(messages):
-    dev_at, _ = last_answer(messages, "developer")
-    review_at, review = last_answer(messages, "reviewer")
-    _, plan = last_answer(messages, "planner")
-    attempts = sum(
-        1
-        for m in messages
-        if m.type == "ai" and m.name == "developer" and m.content and not m.tool_calls
-    )
-    # approval only counts if the developer didn't change anything after the review
-    approved = review_at > dev_at and review.lstrip("*#_ ").upper().startswith(
-        "APPROVED"
-    )
-    return {"plan": plan, "review": review, "approved": approved, "attempts": attempts}
 
 
 def to_response(run):
@@ -62,104 +39,50 @@ def to_response(run):
         "parent_id": run.parent_id,
         "message": run.message,
         "created_at": run.created_at,
-        "result": {
-            k: getattr(run, k)
-            for k in ["answer", "plan", "files", "review", "approved", "attempts"]
-        },
+        "result": {k: getattr(run, k) for k in ["answer", "plan", "files", "review", "approved", "attempts"]},
     }
 
 
-def prepare(message, parent_id=None):
-    messages, files = [], {}
-    if parent_id:
-        with Session(engine()) as session:
-            parent = session.get(Run, parent_id)
-            if parent is None:
-                raise HTTPException(404, "Parent run not found.")
-            files = dict(parent.files)  # a copy: the parent's snapshot never changes
-            messages = [("user", parent.message), ("assistant", parent.answer)]
-
-    messages.append(("user", message))
-    config = {"configurable": {"files": files}, "recursion_limit": 60, "callbacks": [CallbackHandler()], "run_name": "ai-development-team-agent"}
-    return messages, files, config
+def load_parent(parent_id):
+    with Session(engine()) as session:
+        parent = session.get(Run, parent_id)
+        if parent is None:
+            raise HTTPException(404, "Parent run not found.")
+        return {"message": parent.message, "files": dict(parent.files)}   # a copy: snapshots never change
 
 
 def save(message, parent_id, files, result):
     with Session(engine()) as session:
-        run = Run(
-            parent_id=parent_id,
-            message=message,
-            answer=result["messages"][-1].content,
-            files=files,
-            **summarize(result["messages"])
-        )
+        run = Run(parent_id=parent_id, message=message, files=files, **result)
         session.add(run)
         session.commit()
         session.refresh(run)
         return to_response(run)
 
 
-async def chat(message, parent_id=None):
-    messages, files, config = prepare(message, parent_id)
-    team = await get_team()
-    result = await team.ainvoke({"messages": messages}, config)
-    return save(message, parent_id, files, result)
-
-
-def progress(ns, task):
-    # one LangGraph "tasks" event -> the progress events the browser shows
-    started = "input" in task
-    if not ns:  # top-level graph: the query moving between supervisor and agents
-        event = {
-            "type": "agent",
-            "name": task["name"],
-            "status": "start" if started else "done",
-        }
-        if task["name"] == "reviewer" and not started:
-            _, review = last_answer(
-                (task.get("result") or {}).get("messages", []), "reviewer"
-            )
-            if review:
-                event["approved"] = review.lstrip("*#_ ").upper().startswith("APPROVED")
-        return [event]
-    agent = ns[0].split(":")[0]
-    if started and task["name"] == "tools" and agent != "supervisor":
-        calls = task["input"]
-        calls = calls if isinstance(calls, list) else [calls["tool_call"]]
-        return [
-            {
-                "type": "tool",
-                "agent": agent,
-                "name": c["name"],
-                "path": c["args"].get("path"),
-            }
-            for c in calls
-        ]
+def _callbacks():
+    if env("LANGFUSE_PUBLIC_KEY") and env("LANGFUSE_SECRET_KEY"):
+        try:
+            from langfuse.langchain import CallbackHandler
+            return [CallbackHandler()]
+        except Exception:
+            log.warning("Langfuse unavailable; tracing disabled", exc_info=True)
     return []
 
 
-def chat_stream(message, parent_id=None):
-    # runs before the response starts, so a missing parent is still a real 404
-    messages, files, config = prepare(message, parent_id)
+async def start_chat(message, parent_id=None) -> str:
+    """Validates the parent (a real 404), then starts the run as a background job."""
+    parent = await asyncio.to_thread(load_parent, parent_id) if parent_id else None
 
-    async def events():
-        try:
-            result = None
-            team = await get_team()
-            async for ns, mode, data in team.astream(   # MCP tools are async-only
-                    {"messages": messages}, config,
-                    stream_mode=["tasks", "values"], subgraphs=True):
-                if mode == "tasks":
-                    for event in progress(ns, data):   # no "yield from" in async functions
-                        yield event
-                elif not ns:
-                    result = data   # final top-level state
-            yield {"type": "done", "run": save(message, parent_id, files, result)}
-        except Exception:   # the 200 status is already sent, so report failure as an event
-            log.exception("Streaming run failed")
-            yield {"type": "error", "error": "The team couldn\u2019t finish this run. Check the FastAPI logs."}
+    async def runner(emit):
+        files = dict(parent["files"]) if parent else {}
+        config = {"callbacks": _callbacks(), "run_name": "ai-development-team-agent",
+                  "configurable": {"files": files, "emit": emit, "stats": {"writes": 0}}}
+        team = await get_team()
+        result = await run_team(team, message, parent, files, emit, config)
+        return await asyncio.to_thread(save, message, parent_id, files, result)
 
-    return events()
+    return jobs.start(runner)
 
 
 def get_run(run_id):
@@ -175,10 +98,12 @@ def download_run(run_id):
         run = session.get(Run, run_id)
         if run is None:
             raise HTTPException(404, "Run not found.")
-        files = run.files
+        files = dict(run.files)
 
     buffer = io.BytesIO()  # build the zip in memory, not on disk
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as z:
-        for path, content in files.items():  # write_file already blocks "../" paths
-            z.writestr(path, content)
+        for path, content in files.items():
+            clean = safe_path(path)  # never trust stored names: blocks ../ and absolute paths
+            if clean:
+                z.writestr(clean, content)
     return buffer.getvalue()

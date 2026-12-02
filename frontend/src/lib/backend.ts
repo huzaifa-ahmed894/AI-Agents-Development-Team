@@ -2,7 +2,9 @@ import "server-only";
 
 // Server-only bridge to FastAPI. The browser never sees BACKEND_URL or BACKEND_API_KEY:
 // it calls /api/team/..., and this file adds the X-API-KEY header on the server.
-const TIMEOUT_MS = 600_000; // a full plan -> code -> review loop can take a few minutes
+// Every call here is SHORT (starting a run and polling are separate requests), so Vercel's
+// function time limit and Railway's proxy timeout can no longer kill a long run.
+const TIMEOUT_MS = 25_000;
 
 export async function forward(path: string, init?: RequestInit, { raw = false } = {}): Promise<Response> {
   const configured = process.env.BACKEND_URL || "http://localhost:8000";
@@ -15,31 +17,32 @@ export async function forward(path: string, init?: RequestInit, { raw = false } 
   }
   try {
     const response = await fetch(new URL(path, base), {
-      ...init, cache: "no-store", signal: AbortSignal.timeout(TIMEOUT_MS),
+      ...init, cache: "no-store", redirect: "error", signal: AbortSignal.timeout(TIMEOUT_MS),
       headers: { "Content-Type": "application/json", "X-API-KEY": process.env.BACKEND_API_KEY || "" },
     });
     if (!response.ok) {
       // Never pass backend details (stack traces, provider errors) through to the browser.
       const error = response.status === 404 ? "That run doesn’t exist on the backend."
-        : response.status === 403 ? "The backend rejected the API key. Check BACKEND_API_KEY in .env.local."
-        : response.status === 429 ? "The model is rate limited. Wait a moment and try again."
+        : response.status === 403 ? "The backend rejected the API key. Check BACKEND_API_KEY on Vercel."
+        : response.status === 429 ? "The team is busy or rate limited. Wait a moment and try again."
         : response.status === 422 ? "The backend rejected this request."
-        : "The team couldn’t finish this run. Check the FastAPI logs.";
+        : "The team couldn’t finish this run. Please try again.";
       return Response.json({ error }, { status: response.status >= 500 ? 502 : response.status });
     }
     if (raw) {
       return new Response(response.body, { headers: {
         "Content-Type": response.headers.get("Content-Type") || "application/octet-stream",
         "Content-Disposition": response.headers.get("Content-Disposition") || "attachment",
+        "X-Content-Type-Options": "nosniff",
         "Cache-Control": "no-store, no-transform",
       } });
     }
-    return Response.json(await response.json(), { headers: { "Cache-Control": "no-store" } });
+    return Response.json(await response.json(), { status: response.status, headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     const timedOut = error instanceof Error && ["TimeoutError", "AbortError"].includes(error.name);
     return Response.json({ error: timedOut
-      ? "The team took longer than 10 minutes. The run may still finish on the backend, but this page can’t get its ID."
-      : "Couldn’t reach FastAPI. Make sure the backend is running on BACKEND_URL." },
+      ? "The backend didn’t answer in time. Please try again."
+      : "Couldn’t reach the backend. Check BACKEND_URL on Vercel and that Railway is running." },
     { status: timedOut ? 504 : 503 });
   }
 }

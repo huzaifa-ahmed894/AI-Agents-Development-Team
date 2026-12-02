@@ -1,27 +1,23 @@
-import json
 from uuid import UUID
 
-from fastapi import APIRouter, Response
-from fastapi.encoders import jsonable_encoder
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Query, Response
 
-from modules.ai_team import service
+from modules.ai_team import jobs, service
 from modules.ai_team.schema import ChatRequest
 
 ai_agent_router = APIRouter(prefix="/api/team")
 
 
-@ai_agent_router.post("/chat")
-async def chat(payload: ChatRequest):
-    return await service.chat(payload.message, payload.parent_id)
+@ai_agent_router.post("/jobs", status_code=202)
+async def start_job(payload: ChatRequest):
+    """Start a run in the background. Poll GET /jobs/{id} for progress and the final run."""
+    return {"job_id": await service.start_chat(payload.message, payload.parent_id)}
 
-@ai_agent_router.post("/chat/stream")
-def chat_stream(payload: ChatRequest):
-    events = service.chat_stream(payload.message, payload.parent_id)
-    return StreamingResponse(
-        (f"data: {json.dumps(jsonable_encoder(e))}\n\n" async for e in events),
-        media_type="text/event-stream",
-    )
+
+@ai_agent_router.get("/jobs/{job_id}")
+def poll_job(job_id: UUID, after: int = Query(0, ge=0, le=10_000)):
+    return jobs.poll(str(job_id), after)
+
 
 @ai_agent_router.get("/runs/{run_id}")
 def get_run(run_id: UUID):

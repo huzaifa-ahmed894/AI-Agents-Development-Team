@@ -26,97 +26,54 @@ It does **not** run or test the generated code. Review is by reading only.
 
 ```mermaid
 flowchart LR
-    U[Browser] --> N[Next.js :3000<br/>/api/team/*]
-    N -- SSE --> F[FastAPI :8000<br/>/api/team/*]
-    F --> S[Supervisor]
-    S --> P[planner]
-    S --> D[developer]
-    S --> R[reviewer]
-    P & D & R & S --> L[LLM: Groq]
-    P & D -.-> C7[Context7 MCP]
-    P -.-> T[Tavily search]
+    U[Browser] -->|login prompt| N[Next.js on Vercel<br/>/api/team/*]
+    N -->|X-API-KEY, short requests| F[FastAPI on Railway]
+    F --> J[Background job]
+    J --> P[planner] --> D[developer] --> R[reviewer]
+    P & D & R --> L[LLM: Groq]
     F --> DB[(PostgreSQL)]
     F -.-> LF[Langfuse]
 ```
 
-Agent loop:
+The order is **plain code, not an LLM supervisor**: planner -> developer -> reviewer, then back to the developer
+(max `MAX_DEVELOPER_PASSES`, default 2) until the reviewer replies `APPROVED`. The reviewer always runs, and each
+agent gets a short brief (request, plan, feedback, files) instead of the whole conversation. Greetings and short
+questions ("Hi") get one cheap reply and skip the team. Small revisions skip the planner.
 
-```mermaid
-flowchart LR
-    A[Request] --> P[Plan] --> D[Develop] --> R{Review}
-    R -- changes requested --> D
-    R -- approved or 3 passes --> Done[Summary, saved as a run]
-```
+`POST /api/team/jobs` returns a job id at once; the browser polls `GET /api/team/jobs/{id}?after=N`.
+Every HTTP request is short, so Vercel/Railway time limits no longer kill long runs.
 
-## Low-level design (LLD)
-
-### Backend (`backend/`)
-
-| File | Responsibility |
-|---|---|
-| `main.py` | App setup, API key middleware and router |
-| `middlewares/authenticate.py` | Compares the `X-API-KEY` header with `AUTHENTICATED_KEY`. `/`, `/docs` and `/openapi.json` are public |
-| `modules/ai_team/router.py` | HTTP and streaming endpoints |
-| `modules/ai_team/schema.py` | Request model |
-| `modules/ai_team/service.py` | Prepare the run, stream progress, summarize, save, zip |
-| `modules/ai_team/graph.py` | Model settings, agent prompts, supervisor |
-| `modules/ai_team/tools.py` | `list_files`, `read_file`, `write_file`, `web_search` |
-| `core/mcp.py` | Loads Context7 tools through `npx` |
-| `core/database/postgres.py` | `Run` table and engine; creates the table on first use |
-
-### Agent tools
-
-| Agent | Tools |
-|---|---|
-| planner | `list_files`, `read_file`, Context7, `web_search` (only if `TAVILY_API_KEY` is set) |
-| developer | `list_files`, `read_file`, `write_file`, Context7 |
-| reviewer | `list_files`, `read_file` |
-
-`write_file` rejects absolute paths and `..`, and enforces the file count and size limits. If Context7 fails to load, the team runs without it.
-
-### API
+## API (backend)
 
 | Method and path | Purpose |
 |---|---|
-| `POST /api/team/chat` | Run the team and return the saved run |
-| `POST /api/team/chat/stream` | The same, as server-sent events |
+| `GET /health` | Public healthcheck |
+| `POST /api/team/jobs` | Start a run: `{ "message": "...", "parent_id": "<uuid, optional>" }` -> `{ "job_id" }` |
+| `GET /api/team/jobs/{id}?after=N` | `{ events, next, done }`; the last event is `done` (with `run`) or `error` |
 | `GET /api/team/runs/{id}` | Load a run |
 | `GET /api/team/runs/{id}/download` | Download its files as a zip |
 
-Request body for both `POST` routes: `{ "message": "...", "parent_id": "<uuid, optional>" }`
+All routes except `/health` need the `X-API-KEY` header.
 
-Stream events:
-
-| `type` | Fields |
-|---|---|
-| `agent` | `name`, `status` (`start` or `done`), `approved` (reviewer only) |
-| `tool` | `agent`, `name`, `path` |
-| `done` | `run` |
-| `error` | `error` |
-
-Run response:
-
-```json
-{ "id": "", "parent_id": null, "message": "", "created_at": "",
-  "result": { "answer": "", "plan": "", "files": {}, "review": "", "approved": true, "attempts": 1 } }
-```
-
-### Data model (`runs` table)
-
-`id`, `parent_id` (self reference), `message`, `answer`, `plan`, `review`, `approved`, `attempts`, `files` (JSONB), `created_at`
-
-A run counts as approved only if the reviewer replied `APPROVED` after the developer's last change.
-
-### Frontend (`frontend/src/`)
+## Files
 
 | Path | Responsibility |
 |---|---|
-| `app/api/team/` | Proxy routes: chat (streaming), run, download |
-| `lib/backend.ts` | Forwards to FastAPI (10 minute timeout), hides backend error details |
-| `lib/api.ts`, `lib/contracts.ts` | Reads the event stream, validates runs, groups versions into projects |
-| `lib/storage.ts` | Sidebar shortcuts in `localStorage` |
-| `hooks/use-runs.ts` | App state |
-| `components/` | UI |
+| `backend/main.py` | App, middleware order, `/health`, docs off in production |
+| `backend/core/security.py` | API-key auth (constant time, fails closed), rate limits, security headers |
+| `backend/core/config.py` | Env helpers and limits |
+| `backend/modules/ai_team/graph.py` | Models, prompts, the planner/developer/reviewer pipeline |
+| `backend/modules/ai_team/jobs.py` | Background jobs, concurrency cap, timeout |
+| `backend/modules/ai_team/service.py` | Start run, save, zip |
+| `backend/modules/ai_team/tools.py` | File tools, path safety, doc-result truncation |
+| `frontend/src/proxy.ts` | Password gate for the whole site |
+| `frontend/next.config.ts` | Security headers (CSP, HSTS, frame-ancestors...) |
+| `frontend/src/lib/backend.ts` | Server-side forwarder (adds the key, hides error details) |
+| `frontend/src/lib/api.ts` | Starts a run and polls for progress |
+
+## Deploying
+
+See [DEPLOYMENT.md](DEPLOYMENT.md).
 
 ## Setup
 
@@ -153,7 +110,7 @@ LANGFUSE_BASE_URL=
 ```
 
 ```bash
-uv run --env-file .env fastapi dev main.py      # http://localhost:8000, API docs at /docs
+ENVIRONMENT=development uv run --env-file .env fastapi dev main.py   # http://localhost:8000, docs at /docs
 ```
 
 Keep `--env-file .env`: the model settings are read at import time, before `main.py` loads `.env`.
@@ -180,6 +137,6 @@ npm run lint && npm run typecheck && npm run build && npm test
 
 ## Known limitations
 
-- **One shared API key, no user accounts.** Anyone who can reach the frontend can use the API.
+- **One shared API key, no user accounts.** Anyone with the site password can use the API.
 - There is no endpoint to list runs. The browser remembers its own, and you can open any run by ID.
 - Free model tiers can hit rate limits; the client retries up to 6 times.
