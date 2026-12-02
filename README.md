@@ -12,7 +12,7 @@ It does **not** run or test the generated code. Review is by reading only.
 
 ## Live Links
 
-- **Frontend:** [https://multi-agents-labs.vercel.app/](https://multi-agents-labs.vercel.app/) - **Backend API:** [https://ai-agents-development-team-production-c09ae469.up.railway.app]([https://your-backend-url.com](https://ai-agents-development-team-production-c09ae469.up.railway.app/)) (Swagger docs at /docs)
+- **Frontend:** [https://multi-agents-labs.vercel.app/](https://multi-agents-labs.vercel.app/) - *Backend API:* [https://ai-agents-development-team-production-c09ae469.up.railway.app/](https://ai-agents-development-team-production-c09ae469.up.railway.app/) (Swagger docs at /docs)
 
 ## Why it is built this way
 
