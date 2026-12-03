@@ -7,10 +7,9 @@ import { useTheme } from "@/hooks/use-theme";
 import type { Project } from "@/lib/contracts";
 import { Composer } from "./composer";
 import { Dialog } from "./dialog";
-import { RunView } from "./run-view";
 import { Sidebar } from "./sidebar";
 import { Welcome } from "./welcome";
-import { Working } from "./working";
+import { Thread } from "./thread";
 
 const RUN_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -72,7 +71,8 @@ export function App() {
     return () => document.removeEventListener("keydown", onKey);
   }, [drawer]);
 
-  const title = runs.pending ? "Working…" : runs.activeProject?.title ?? "New project";
+  const title = runs.activeProject?.title ?? (runs.pending ? runs.pending.message : "New project");
+  const thread = (runs.activeProject?.versions ?? []).flatMap((v, i) => runs.cache[v.id] ? [{ run: runs.cache[v.id], version: `v${i + 1}` }] : []);
 
   return <div className={`app ${drawer ? "drawer-open" : ""}`}>
     <a href="#task" className="skip-link">Skip to the task box</a>
@@ -93,15 +93,14 @@ export function App() {
 
       <div className="scroll">
         {!runs.ready ? <div className="center muted"><LoaderCircle className="spin" size={20} /> Loading…</div>
-          : runs.pending ? <Working pending={runs.pending} revising={runs.pending.parentId ? versionOf(runs.pending.parentId) ?? "a run" : null} />
-          : !runs.activeId ? <Welcome disabled={!runs.ready} onPrompt={(q) => { setDraft(q); document.getElementById("task")?.focus(); }} />
-          : runs.active ? <RunView run={runs.active} project={runs.activeProject} select={go} />
-          : runs.loadError ? <div className="notice" role="alert"><TriangleAlert size={18} /><div>
-              <strong>Couldn’t load this run</strong><p>{runs.loadError}</p>
+          : runs.activeId && !runs.active && runs.loadError ? <div className="notice" role="alert"><TriangleAlert size={18} /><div>
+              <strong>Couldn’t load this conversation</strong><p>{runs.loadError}</p>
               <div className="notice-actions"><button className="secondary-button" onClick={runs.retryLoad}><RefreshCw size={14} /> Try again</button>
                 <button className="text-button" onClick={() => go(null)}>Start a new project</button></div>
             </div></div>
-          : <div className="center muted"><LoaderCircle className="spin" size={20} /> Loading run…</div>}
+          : runs.activeId && !runs.active && !runs.pending ? <div className="center muted"><LoaderCircle className="spin" size={20} /> Loading conversation…</div>
+          : !runs.activeId && !runs.pending ? <Welcome disabled={!runs.ready} onPrompt={(q) => { setDraft(q); document.getElementById("task")?.focus(); }} />
+          : <Thread runs={thread} pending={runs.pending} scrollKey={runs.activeId ?? "new"} />}
       </div>
 
       {runs.sendError && <div className="send-error" role="alert"><TriangleAlert size={16} /><span>{runs.sendError}</span>

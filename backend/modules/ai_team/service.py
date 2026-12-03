@@ -44,11 +44,19 @@ def to_response(run):
 
 
 def load_parent(parent_id):
+    """The parent run's files plus the last few turns of its chain (for chat context)."""
     with Session(engine()) as session:
-        parent = session.get(Run, parent_id)
-        if parent is None:
+        chain, current = [], parent_id
+        while current and len(chain) < 8:
+            run = session.get(Run, current)
+            if run is None:
+                break
+            chain.append(run)
+            current = run.parent_id
+        if not chain:
             raise HTTPException(404, "Parent run not found.")
-        return {"message": parent.message, "files": dict(parent.files)}   # a copy: snapshots never change
+        return {"message": chain[0].message, "files": dict(chain[0].files),   # a copy: snapshots never change
+                "history": [{"message": r.message, "answer": r.answer} for r in reversed(chain)]}
 
 
 def save(message, parent_id, files, result):

@@ -13,7 +13,8 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from fastapi.testclient import TestClient
 
 from modules.ai_team import service
-from modules.ai_team.graph import Team, is_small_talk, verdict
+from modules.ai_team.graph import Team, route, verdict
+from modules.ai_team.jobs import friendly_error
 from modules.ai_team.tools import safe_path
 
 KEY = {"X-API-KEY": os.environ["AUTHENTICATED_KEY"]}
@@ -89,8 +90,24 @@ def test_validation():
     assert c.post("/api/team/jobs", headers=KEY, json={"message": "hi", "parent_id": str(uuid.uuid4())}).status_code == 404
 
 
+def test_routing():
+    for chat in ["Hi", "hello there", "what are top 5 most popular libraries of python?", "how do I write a loop in python?",
+                 "what is the difference between a list and a tuple", "explain this code", "why does it fail on empty input?"]:
+        assert route(chat) == "chat", chat
+    for build in ["build a CLI calculator", "can you write a calculator in python", "Make this in java now",
+                  "add unit tests", "a CLI calculator with history and colors", "Write a function that reverses a string"]:
+        assert route(build) == "build", build
+
+
+def test_error_messages_are_specific_and_safe():
+    import httpx, openai
+    req = httpx.Request("POST", "http://x")
+    assert "rate limiting" in friendly_error(openai.RateLimitError("secret", response=httpx.Response(429, request=req), body=None))
+    assert "API key" in friendly_error(openai.AuthenticationError("secret", response=httpx.Response(401, request=req), body=None))
+    assert friendly_error(ValueError("secret db password")) == "The team couldn\u2019t finish this run. Please try again."
+
+
 def test_small_talk_skips_team():
-    assert is_small_talk("Hi") and is_small_talk("hello there") and not is_small_talk("build a CLI calculator")
     m = FakeModel(); c = make_client(m)
     events = wait(c, c.post("/api/team/jobs", headers=KEY, json={"message": "Hi"}).json()["job_id"])
     assert events[-1]["type"] == "done" and events[-1]["run"]["result"]["answer"] == "Hello!"

@@ -11,7 +11,25 @@ from fastapi import HTTPException
 from core.config import env_int
 
 log = logging.getLogger(__name__)
-JOB_TTL = 1800   # seconds a finished job stays pollable
+JOB_TTL = 1800
+
+
+def friendly_error(exc: Exception) -> str:
+    """A short, safe reason for the browser. The full exception is only written to the server log."""
+    name, text = type(exc).__name__, str(exc).lower()
+    if name == "RateLimitError":
+        return "The AI provider is rate limiting requests (too many tokens per minute). Wait a minute and try again, or ask for something smaller."
+    if name in ("APITimeoutError", "APIConnectionError", "ReadTimeout", "ConnectTimeout"):
+        return "The AI model took too long to answer. Please try again."
+    if name == "AuthenticationError" or "invalid api key" in text:
+        return "The AI provider rejected the API key. Check GROQ_API_KEY on Railway."
+    if name in ("NotFoundError",) or "model" in text and ("not found" in text or "does not exist" in text or "decommissioned" in text):
+        return "The configured AI model isn’t available. Check GROQ_MODEL on Railway."
+    if "tool_use_failed" in text or "failed to call a function" in text:
+        return "The model failed to format a file write. Please try again."
+    if name == "OperationalError":
+        return "The database is unavailable right now. Please try again in a moment."
+    return "The team couldn’t finish this run. Please try again."   # seconds a finished job stays pollable
 
 
 @dataclass
@@ -51,9 +69,9 @@ def start(runner) -> str:
         except asyncio.TimeoutError:
             log.error("run timed out")
             job.events.append({"type": "error", "error": "The run took too long and was stopped. Try a smaller request."})
-        except Exception:
+        except Exception as exc:
             log.exception("run failed")
-            job.events.append({"type": "error", "error": "The team couldn\u2019t finish this run. Please try again."})
+            job.events.append({"type": "error", "error": friendly_error(exc)})
         finally:
             job.done, job.finished_at = True, time.time()
 

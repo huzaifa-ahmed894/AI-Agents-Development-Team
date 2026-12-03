@@ -5,6 +5,7 @@ conversation, and a weak model can simply forget to call the reviewer. Plain cod
 so the reviewer ALWAYS runs after the developer, and each agent only sees a short, targeted brief
 instead of the entire message history.
 """
+import logging
 import os
 import re
 
@@ -14,6 +15,7 @@ from langchain_openai import ChatOpenAI
 from core.config import env, env_int
 from modules.ai_team.tools import list_files, read_file, web_search, write_file
 
+log = logging.getLogger(__name__)
 MAX_DEVELOPER_PASSES = env_int("MAX_DEVELOPER_PASSES", 2)
 INLINE_FILES_CHARS = 24_000      # files are pasted into prompts up to this size (saves tool round-trips)
 REVIEW_FILES_CHARS = 60_000
@@ -41,21 +43,40 @@ REVIEWER_PROMPT = (
     "a numbered list of at most 6 specific, necessary fixes. No style nitpicks."
 )
 CHAT_PROMPT = (
-    "You are the assistant of an AI Development Team (planner, developer, reviewer) that writes small "
-    "Python programs. Answer briefly and friendly. If the person wants code, ask them to describe the "
-    "program they want."
+    "You are the assistant of an AI Development Team (planner, developer, reviewer) that builds small "
+    "programs. In this chat you answer questions and explain code clearly and accurately, using Markdown "
+    "(short paragraphs, lists, fenced code blocks). Keep answers focused. If project files are provided, "
+    "use them when the question is about the code. If the person wants something built or changed, tell "
+    "them to describe it as a request (for example: 'Build a ...' or 'Add ... to the code') so the team "
+    "can do it. Never claim you ran code."
 )
 
-BUILD_HINT = re.compile(
-    r"\b(build|create|make|write|implement|generate|develop|code|script|program|app|cli|function|class|"
-    r"fix|add|refactor|update|change|modify|remove|rename|calculator|api|bot|scraper|game|tool|test|"
-    r"parser|converter|server|project|python|file)\b", re.I)
+QUESTION_START = re.compile(
+    r"^\s*(what|why|how|which|who|whom|when|where|is|are|am|was|were|can|could|would|will|should|do|does|did|"
+    r"explain|tell|describe|compare|define|summari[sz]e|recommend|suggest|difference)\b", re.I)
+REQUEST = re.compile(
+    r"^\s*(please\s+)?(can|could|would|will)\s+you\s+(please\s+)?(build|create|make|write|implement|generate|"
+    r"develop|code|fix|add|refactor|update|change|modify|convert|rewrite|optimi[sz]e|improve|debug|port|translate)\b", re.I)
+BUILD_VERB = re.compile(
+    r"\b(build|create|make|write|implement|generate|develop|code|fix|add|refactor|update|change|modify|remove|"
+    r"rename|convert|rewrite|optimi[sz]e|improve|debug|port|translate)\b", re.I)
+BUILD_NOUN = re.compile(
+    r"\b(calculator|app|script|program|cli|bot|api|game|scraper|parser|converter|server|tool|function|class|"
+    r"module|project|website|backend|frontend)\b", re.I)
 
 
-def is_small_talk(message: str) -> bool:
-    """Greetings and short questions get one cheap reply instead of a full team run."""
-    text = message.strip()
-    return len(text) <= 80 and not BUILD_HINT.search(text)
+def route(message: str) -> str:
+    """'chat' = answer with one model call (questions, greetings, explaining the current code).
+    'build' = run the planner -> developer -> reviewer team. Questions never go to the team,
+    even when they mention Python, because the team path is slower and much more likely to fail."""
+    m = message.strip()
+    if REQUEST.search(m):
+        return "build"
+    if QUESTION_START.search(m) or m.endswith("?"):
+        return "chat"
+    if BUILD_VERB.search(m) or BUILD_NOUN.search(m):
+        return "build"
+    return "chat" if len(m) <= 40 else "build"
 
 
 def reasoning_effort(model_name: str) -> str | None:
@@ -111,8 +132,8 @@ class Team:
     """Holds the models/agents. Built once; each run only passes its own `files` + `emit`."""
 
     def __init__(self, docs_tools=(), model=None, dev_model=None):
-        self.light = model or create_chat_model(max_tokens=1500)
-        self.dev_model = dev_model or model or create_chat_model(max_tokens=8000)
+        self.light = model or create_chat_model(max_tokens=2000)
+        self.dev_model = dev_model or model or create_chat_model(max_tokens=env_int("DEV_MAX_TOKENS", 6000))
         planner_tools = [web_search] if os.getenv("TAVILY_API_KEY") else []
         # Documentation (Context7) tools are opt-in: each lookup adds thousands of prompt tokens.
         self.planner = create_agent(self.light, planner_tools, name="planner", system_prompt=PLANNER_PROMPT) if planner_tools else None
@@ -123,8 +144,16 @@ class Team:
         reply = await (model or self.light).ainvoke([("system", role_prompt), ("user", user)], config)
         return as_text(reply.content).strip()
 
-    async def chat(self, message: str, context: str, config: dict) -> str:
-        return await self._call(CHAT_PROMPT, (context + "\n\n" if context else "") + message, config)
+    async def chat(self, message: str, history: list, files: dict, config: dict) -> str:
+        """History goes first (oldest to newest) so the earlier part of the prompt stays cacheable."""
+        turns = [("system", CHAT_PROMPT)]
+        for item in history[-6:]:
+            turns += [("user", item["message"][:2000]), ("assistant", item["answer"][:2000])]
+        user = message
+        if files:
+            user = f"Project files:\n{render_files(files, 12_000)}\n\nQuestion:\n{message}"
+        reply = await self.light.ainvoke(turns + [("user", user)], config)
+        return as_text(reply.content).strip()
 
     async def plan(self, request: str, files: dict, config: dict) -> str:
         brief = f"Request:\n{request}\n\nExisting files:\n{render_files(files, 6_000)}"
@@ -142,8 +171,16 @@ class Team:
         total = sum(len(v) for v in files.values())
         parts.append("Current files:\n" + (render_files(files, INLINE_FILES_CHARS) if total <= INLINE_FILES_CHARS
                                           else "\n".join(sorted(files)) + "\n(use read_file to open them)"))
-        result = await self.developer.ainvoke({"messages": [("user", "\n\n".join(parts))]}, {**config, "recursion_limit": 24})
-        return as_text(result["messages"][-1].content).strip()
+        for attempt in (1, 2):
+            try:
+                result = await self.developer.ainvoke({"messages": [("user", "\n\n".join(parts))]}, {**config, "recursion_limit": 24})
+                return as_text(result["messages"][-1].content).strip()
+            except Exception as exc:
+                # Models sometimes emit a malformed tool call; one retry with a reminder usually fixes it.
+                if attempt == 2 or type(exc).__name__ == "RateLimitError":
+                    raise
+                log.warning("developer attempt failed (%s), retrying once", type(exc).__name__, exc_info=True)
+                parts.append("Your previous attempt failed to produce a valid tool call. Call write_file with valid JSON arguments.")
 
     async def review(self, request: str, plan: str, files: dict, config: dict) -> str:
         brief = (f"Request:\n{request}\n\nAcceptance criteria:\n{plan or '(none: judge against the request)'}\n\n"
@@ -153,17 +190,16 @@ class Team:
 
 async def run_team(team: Team, message: str, parent: dict | None, files: dict, emit, config: dict) -> dict:
     """Run one request. `files` is mutated in place. Returns plan/review/approved/attempts/answer."""
-    context = ""
-    if parent:
-        context = f"Earlier request in this project: {parent['message'][:500]}"
+    context = f"Earlier request in this project: {parent['message'][:500]}" if parent else ""
     agent = lambda name, status, **kw: emit({"type": "agent", "name": name, "status": status, **kw})
     cfg = lambda who: {**config, "configurable": {**config["configurable"], "agent": who}}
 
     agent("supervisor", "start")
-    if is_small_talk(message) and not files:
-        answer = await team.chat(message, context, cfg("supervisor"))
+    if route(message) == "chat":
+        answer = await team.chat(message, (parent or {}).get("history", []), files, cfg("supervisor"))
         agent("supervisor", "done")
-        return {"plan": "", "review": "", "approved": False, "attempts": 0, "answer": answer or "Hi! Describe a Python program and I'll build it."}
+        return {"plan": "", "review": "", "approved": False, "attempts": 0,
+                "answer": answer or "I couldn’t come up with an answer. Try rephrasing your question."}
 
     plan = ""
     if not files or len(message) > 400:   # small revisions skip the planner

@@ -22,7 +22,7 @@ export function parseEvents(buffer: string): { events: Record<string, unknown>[]
 
 
 // What this browser remembers about a run (the sidebar). The full run lives in Postgres.
-export type RunMeta = { id: string; parentId: string | null; title: string; approved: boolean; createdAt: string };
+export type RunMeta = { id: string; parentId: string | null; title: string; approved: boolean; createdAt: string; chat?: boolean };
 
 
 const record = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -47,6 +47,7 @@ export function parseRun(value: unknown): Run {
 
 export const toMeta = (run: Run): RunMeta => ({
  id: run.id, parentId: run.parentId, title: run.message.slice(0, 80), approved: run.approved, createdAt: run.createdAt,
+  chat: run.attempts === 0 && !run.plan.trim(),   // answered directly, not built by the team
 });
 
 

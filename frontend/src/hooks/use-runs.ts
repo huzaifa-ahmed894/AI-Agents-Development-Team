@@ -104,7 +104,7 @@ export function useRuns() {
 
 
  return {
-   ready, projects, activeId, active, pending, sendError, storageError: state.storageError,
+   ready, projects, activeId, active, cache, pending, sendError, storageError: state.storageError,
    activeProject: projects.find((p) => p.versions.some((v) => v.id === activeId)),
    loadError: loadError && loadError.id === activeId ? loadError.message : null,
    select: (id: string | null) => { dispatch({ type: "select", id }); setSendError(null); },
