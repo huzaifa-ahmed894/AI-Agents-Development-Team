@@ -20,6 +20,14 @@ export function RunView({ run, project, select }: { run: Run; project?: Project;
   const versions = project?.versions ?? [];
   const fileCount = Object.keys(run.files).length;
 
+  // Greetings and short questions never reach the team: show them as a simple conversation.
+  if (run.attempts === 0 && fileCount === 0 && !run.plan.trim()) {
+    return <article className="chat" data-enter>
+      <div className="bubble user">{run.message}</div>
+      <div className="bubble bot"><Markdown content={run.answer} /></div>
+    </article>;
+  }
+
   return <article className="run" data-enter>
     <header className="run-header">
       {versions.length > 1 && <nav className="version-trail" aria-label="Versions of this project">
@@ -46,8 +54,8 @@ export function RunView({ run, project, select }: { run: Run; project?: Project;
 
     <div className="run-body">
       <div className="report">
-        <Section title="Summary" body={run.answer} empty="The supervisor didn’t write a summary." />
-        <Section title="Plan" body={run.plan} empty="No plan this time. For small revisions the supervisor can skip the planner." open={!!run.plan.trim()} />
+        <Section title="Summary" body={run.answer} empty="No summary was written." />
+        <Section title="Plan" body={run.plan} empty="No plan this time. Small revisions skip the planner." open={!!run.plan.trim()} />
         <Section title="Review" body={run.review} empty="The reviewer didn’t reply in this run." />
       </div>
       <FileViewer key={run.id} files={run.files} />

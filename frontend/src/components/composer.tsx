@@ -19,7 +19,7 @@ export function Composer({ value, onChange, onSend, onNewProject, revising, disa
         {revising
           ? <><GitBranch size={13} /> Revising <b>{revising}</b>. The team starts from its files.
             <button type="button" className="text-button" onClick={onNewProject} disabled={pending}>Start a new project instead</button></>
-          : <><Sparkles size={13} /> New project. The planner will scope it first.</>}
+          : <><Sparkles size={13} /> New project. The team starts from scratch.</>}
       </div>
       <label htmlFor="task" className="sr-only">{revising ? "Describe the change" : "Describe what to build"}</label>
       <textarea id="task" ref={ref} value={value} onChange={(e) => onChange(e.target.value)} rows={1} maxLength={12000} disabled={disabled}

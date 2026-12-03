@@ -1,6 +1,6 @@
 "use client";
 
-import { FolderGit2, Import, Moon, PanelLeftClose, Plus, Sun, Trash2 } from "lucide-react";
+import { FolderGit2, Import, Moon, PanelLeftClose, Plus, Sparkles, Sun, Trash2 } from "lucide-react";
 import type { Project } from "@/lib/contracts";
 
 export function Sidebar({ projects, activeId, ready, storageError, select, newProject, importRun, forget, close, dark, toggleTheme }: {
@@ -11,7 +11,7 @@ export function Sidebar({ projects, activeId, ready, storageError, select, newPr
   return <>
     <div className="sidebar-brand">
       <button className="wordmark" onClick={newProject} aria-label="AI Development Team, new project">
-        <span className="wordmark-mark" aria-hidden><span>AI</span><i /></span><span>dev<b>team</b></span>
+        <span className="wordmark-mark" aria-hidden><Sparkles size={16} strokeWidth={1.8} /></span><span>AI Dev <b>Team</b></span>
       </button>
       <button className="icon-button sidebar-close" onClick={close} aria-label="Close sidebar"><PanelLeftClose size={18} /></button>
     </div>
@@ -48,7 +48,7 @@ export function Sidebar({ projects, activeId, ready, storageError, select, newPr
     </div>
 
     <div className="sidebar-footer">
-      <p>{storageError ? "Browser storage is unavailable. Copy run IDs before leaving." : "Shortcuts live in this browser. Runs are stored in Postgres."}</p>
+      <p>{storageError ? "Browser storage is unavailable. Copy run IDs before leaving." : "Project shortcuts live in this browser. Runs are saved on the server."}</p>
       <button className="icon-button" onClick={toggleTheme} aria-label={dark ? "Switch to light theme" : "Switch to dark theme"}>
         {dark ? <Sun size={16} /> : <Moon size={16} />}
       </button>
